@@ -10,25 +10,42 @@ import uuid
 import subprocess
 import base64
 import json
+from typing import Optional
 
 # ==========================================
-# 环境变量 - 完全从 .env 读取
+# 环境变量 - 从 .env 读取
 # ==========================================
 load_dotenv(".env")
 
 VOLC_API_KEY = os.getenv("VOLC_API_KEY")
-VOLC_SPEAKER = os.getenv("VOLC_SPEAKER")
 
 # 检查环境变量
 if not VOLC_API_KEY:
     print("❌ 错误: VOLC_API_KEY 未在 .env 中设置")
     exit(1)
-if not VOLC_SPEAKER:
-    print("❌ 错误: VOLC_SPEAKER 未在 .env 中设置")
-    exit(1)
 
-print(f"✅ API Key: {VOLC_API_KEY[:10]}...")
-print(f"✅ Speaker: {VOLC_SPEAKER}")
+# ==========================================
+# 音色映射表
+# ==========================================
+SPEAKER_MAP = {
+    "xiaohe": "zh_female_xiaohe_uranus_bigtts",  # 甜美
+    "vv": "zh_female_vv_uranus_bigtts",  # 温柔
+    "tianmei": "zh_female_tianmeixiaoyuan_uranus_bigtts",  # 可爱
+    "meilinvyou": "zh_female_meilinvyou_uranus_bigtts",  # 御姐
+    "gufengshaoyu": "zh_female_gufengshaoyu_uranus_bigtts"  # 少御
+}
+
+#设置默认音色
+DEFAULT_SPEAKER = "vv"
+
+# 音色中文名称映射（用于前端展示）
+SPEAKER_NAMES = {
+    "xiaohe": "甜美",
+    "vv": "温柔",
+    "tianmei": "可爱",
+    "meilinvyou": "御姐",
+    "gufengshaoyu": "少御"
+}
 
 # ==========================================
 # FastAPI
@@ -41,8 +58,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"]
 )
-
-# ... 其余代码保持不变 ...
 
 # ==========================================
 # FunASR
@@ -65,6 +80,7 @@ os.makedirs(TEMP_DIR, exist_ok=True)
 # ==========================================
 class TTSRequest(BaseModel):
     text: str
+    speaker_key: Optional[str] = None  # 音色键值，如 "vv", "xiaohe" 等
 
 
 # ==========================================
@@ -88,6 +104,26 @@ def webm_to_wav(input_path, output_path):
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL
     )
+
+
+# ==========================================
+# 获取音色列表接口
+# ==========================================
+@app.get("/speakers")
+async def get_speakers():
+    """获取所有可用的音色列表"""
+    speakers = []
+    for key, value in SPEAKER_MAP.items():
+        speakers.append({
+            "key": key,
+            "name": SPEAKER_NAMES.get(key, key),
+            "speaker_id": value
+        })
+    return {
+        "code": 200,
+        "speakers": speakers,
+        "default": DEFAULT_SPEAKER  # 默认音色
+    }
 
 
 # ==========================================
@@ -118,7 +154,7 @@ async def asr(file: UploadFile = File(...)):
 
 
 # ==========================================
-# TTS - 基于官方示例
+# TTS - 支持音色选择
 # ==========================================
 @app.post("/tts")
 async def tts(data: TTSRequest):
@@ -126,18 +162,32 @@ async def tts(data: TTSRequest):
     if not text:
         return {"code": 400, "message": "empty"}
 
+    # 音色选择逻辑
+    speaker_key = data.speaker_key or DEFAULT_SPEAKER  # 默认使用 vv (温柔)
+
+    # 检查音色是否存在
+    if speaker_key not in SPEAKER_MAP:
+        return {
+            "code": 400,
+            "message": f"Invalid speaker_key. Available: {list(SPEAKER_MAP.keys())}"
+        }
+
+    speaker = SPEAKER_MAP[speaker_key]
+    speaker_name = SPEAKER_NAMES.get(speaker_key, speaker_key)
+
+    print(f"[TTS] 选择的音色: {speaker_name} ({speaker})")
+
     try:
         url = "https://openspeech.bytedance.com/api/v3/tts/unidirectional"
 
         headers = {
             "X-Api-Key": VOLC_API_KEY,
-            "X-Api-Resource-Id": "seed-tts-2.0",  # 使用标准资源ID
+            "X-Api-Resource-Id": "seed-tts-2.0",
             "Content-Type": "application/json",
             "Connection": "keep-alive",
-            "X-Control-Require-Usage-Tokens-Return": "*"  # 官方示例中有这个
+            "X-Control-Require-Usage-Tokens-Return": "*"
         }
 
-        # additions 参数（可选）
         additions = {
             "disable_markdown_filter": False,
             "disable_emoji_filter": False,
@@ -147,7 +197,7 @@ async def tts(data: TTSRequest):
         payload = {
             "req_params": {
                 "text": text,
-                "speaker": VOLC_SPEAKER,  # zh_female_vv_uranus_bigtts
+                "speaker": speaker,  # 使用选择的音色
                 "additions": json.dumps(additions),
                 "audio_params": {
                     "format": "mp3",
@@ -158,9 +208,8 @@ async def tts(data: TTSRequest):
         }
 
         print(f"[TTS] Text: {text[:30]}...")
-        print(f"[TTS] Speaker: {VOLC_SPEAKER}")
+        print(f"[TTS] Speaker: {speaker} ({speaker_name})")
 
-        # 使用 Session 保持连接
         session = requests.Session()
         response = None
 
@@ -186,17 +235,14 @@ async def tts(data: TTSRequest):
 
                     code = resp_data.get("code", 0)
 
-                    # code == 0 表示有音频数据
                     if code == 0 and "data" in resp_data and resp_data["data"]:
                         chunk_audio = base64.b64decode(resp_data["data"])
                         audio_data.extend(chunk_audio)
 
-                    # code == 20000000 表示合成完成
                     elif code == 20000000:
                         print("[TTS] Synthesis completed")
                         break
 
-                    # code > 0 表示错误
                     elif code > 0:
                         print(f"[TTS] API Error: {resp_data}")
                         return {"code": 500, "message": resp_data}
@@ -210,7 +256,7 @@ async def tts(data: TTSRequest):
 
             audio_base64 = base64.b64encode(audio_data).decode()
             print(f"[TTS] Success! Audio size: {len(audio_data)} bytes")
-            return {"code": 200, "audio": audio_base64}
+            return {"code": 200, "audio": audio_base64, "speaker": speaker_key, "speaker_name": speaker_name}
 
         finally:
             if response:
